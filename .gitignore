@@ -1,24 +1,38 @@
-# Apple-supplied artifacts — never commit (you must supply your own)
+# User-owned Apple inputs. Never commit these.
+/artifacts/
+/vm/
+*.ipsw
 *.dmg
-*.dmg.out
-*.im4p
-*.im4p.out
+*.img
+*.qcow2
+*.raw
+*.fd
+AVPBooter*
 kernelcache*
-*ramdisk*
 DeviceTree*
-*.bin
+*ramdisk*
 
-# Build output / binaries
-*.o
-*.out
-*.exe
+# Credentials and local configuration.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# Build and runtime output.
+target/
 build/
-aarch64-softmmu/
-
-# Logs and scratch
-*.log
+vendor/pvg-vulkan/target/
+vendor/pvg-vulkan/vendor/qemu/build/
+vendor/metal2vulkan/target/
 logs/
+pvg-live-runs/
+*.log
+*.core
+core.*
 
-# OS / editor
+# Editors and operating systems.
 .DS_Store
 *.swp
+*~

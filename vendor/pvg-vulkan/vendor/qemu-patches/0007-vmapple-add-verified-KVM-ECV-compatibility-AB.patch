@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gera <gera@72241.local>
+Date: Mon, 17 Aug 2026 11:24:00 -0400
+Subject: [PATCH] vmapple: add verified KVM ECV compatibility A/B
+
+Some Arm KVM hosts expose FEAT_ECV while the accepted Apple-hosted rail does
+not. Add a default-off vmapple diagnostic which lowers only the ECV feature
+field before first execution and verifies the guest-visible KVM readback.
+---
+ target/arm/kvm.c | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/target/arm/kvm.c b/target/arm/kvm.c
+index 467570fd..50fadd37 100644
+--- a/target/arm/kvm.c
++++ b/target/arm/kvm.c
+@@ -2604,6 +2604,49 @@ int kvm_arch_init_vcpu(CPUState *cs)
+         }
+     }
+ 
++    /*
++     * Diagnostic vmapple A/B for hosts which expose FEAT_ECV while the
++     * accepted Apple-hosted KVM rail does not.  Lower only the ECV field in
++     * ID_AA64MMFR0_EL1, before the vCPU has run, and read it back through KVM
++     * so a QEMU object property is never mistaken for guest-visible state.
++     * This stays default-off until a live boot proves it is required.
++     */
++    if (cap_apple_hvc_filter &&
++        g_strcmp0(g_getenv("VMAPPLE_KVM_ECV_AB"), "1") == 0) {
++        uint64_t mmfr0_id = ARM64_SYS_REG(3, 0, 0, 7, 0);
++        uint64_t original = 0;
++        uint64_t requested;
++        uint64_t readback = 0;
++
++        ret = kvm_get_one_reg(cs, mmfr0_id, &original);
++        if (ret) {
++            warn_report("vmapple: cpu%d could not read ID_AA64MMFR0_EL1: %s",
++                        cs->cpu_index, strerror(-ret));
++        } else {
++            requested = original & ~(0xfULL << 60);
++            ret = kvm_set_one_reg(cs, mmfr0_id, &requested);
++            if (ret) {
++                warn_report("vmapple: cpu%d could not lower "
++                            "ID_AA64MMFR0_EL1.ECV: %s",
++                            cs->cpu_index, strerror(-ret));
++            } else {
++                ret = kvm_get_one_reg(cs, mmfr0_id, &readback);
++                if (ret) {
++                    warn_report("vmapple: cpu%d could not verify "
++                                "ID_AA64MMFR0_EL1.ECV: %s",
++                                cs->cpu_index, strerror(-ret));
++                } else if ((readback >> 60) & 0xf) {
++                    warn_report("vmapple: cpu%d ECV readback remained 0x%" PRIx64,
++                                cs->cpu_index, readback);
++                } else {
++                    info_report("vmapple: cpu%d KVM ECV A/B 0x%" PRIx64
++                                " -> 0x%" PRIx64 " (verified)",
++                                cs->cpu_index, original, readback);
++                }
++            }
++        }
++    }
++
+     return kvm_arm_init_cpreg_list(cpu);
+ }
+ 
+-- 
+2.50.1

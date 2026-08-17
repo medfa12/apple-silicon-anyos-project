@@ -1,147 +1,308 @@
-# apple-silicon-anyos-project
+# macOS 26 graphics on non-Apple ARM
 
-Original QEMU work toward running Apple's **XNU / macOS cross-platform** — on a
-Linux or Windows ARM host, not only Apple hardware — through the
-software-emulation (TCG) path, and, for the modern `vmapple` machine, under KVM.
+This project runs the built-in macOS paravirtual graphics driver through QEMU
+and renders its work with Vulkan on an ARM Linux host. The guest is unchanged:
+there is no replacement macOS graphics driver and no custom kext to install.
 
-> **No Apple software is distributed here.** This repository contains only
-> original analysis and original modifications to open-source QEMU. To reproduce
-> any result you must supply your own Apple kernelcache, device tree, and
-> ramdisk (from a restore image you are licensed to use). macOS, XNU, and Apple
-> Silicon are trademarks of Apple Inc.; this project is for interoperability
-> research and education.
+The current source has rendered the macOS 26 Welcome and Language screens on a
+non-Apple ARM machine, including the lake wallpaper, translucent material,
+animated greeting, globe, localized text, list, and controls. The remaining
+goal is a later Aqua screen or the completed desktop.
 
-## Original contributions
+> **Tested host:** Google Cloud Axion bare metal,
+> `c4a-highmem-96-metal`, Ubuntu 24.04 arm64. Other ARM64 KVM machines have not
+> been validated. This is research software, not a general macOS VM product.
 
-The macOS-11 (J273 / A12Z, Big Sur 11.1, XNU 7195.60.75) XNU boot is a known
-public result; what this project contributes is making it **run, build, and
-render cross-platform**, plus a from-scratch graphics path for the modern
-machine:
+No Apple software is included. You must provide your own licensed macOS image,
+firmware, and VM identity files.
 
-1. **Cross-platform boot-to-shell.** The same source tree builds cleanly on a
-   Linux/ARM64 host and reaches an interactive `bash-3.2#` prompt in ~50 s — the
-   Apple-only W^X machinery compiles out entirely on non-Apple hosts.
+## What this adds to `vmapple`
 
-2. **Apple-Silicon host fixes** (`patches/tcg/`):
-   - *Serial visibility* — the early `kprintf` enable flags were being written
-     to the wrong control words; repointing them (verified by disassembling
-     `_kprintf`) plus a UART TX tap is what first produced real serial output.
-   - *W^X JIT batching, ~2.8× faster TB translation* — Apple Silicon enforces
-     strict W^X on JIT pages, and the naïve retrofit toggled the per-thread
-     write-protect bit (a kernel trap) **twice per translation block** because
-     the `TranslationBlock` metadata lives in the JIT region. A thread-local
-     nesting refcount collapses that to one open/close per codegen round, and
-     fixes a latent SIGBUS on block-chaining. Strict superset of the prior
-     trace — every previously reached PC still reached, zero regressions.
+QEMU's `vmapple` machine describes the virtual Apple Silicon computer: CPUs,
+memory, timers, interrupt controller, storage, firmware handoff, and the place
+where a graphics device attaches. That is necessary, but it is not a graphics
+renderer by itself.
 
-3. **Graphical kernel console** (`patches/graphics/`). Activated and fixed the
-   `xnu-ramfb` framebuffer device (dead code upstream — never compiled): QEMU-5.1
-   API drift plus a 16→32 bpp pixel-depth fix, so the kernel software-renders its
-   verbose boot console — through to the `bash-3.2#` prompt — into a framebuffer
-   viewable over VNC. A graphical kernel *console*, not an Aqua desktop.
+On an Apple host, QEMU's usual `apple-gfx` path asks Apple's private
+`ParavirtualizedGraphics.framework` to perform the graphics work. That
+framework is not present on Linux or Windows, so compiling or booting
+`vmapple` alone cannot give a macOS guest accelerated graphics on non-Apple
+hardware.
 
-4. **Framework-free Apple paravirtual-graphics + a Metal→Vulkan translator that
-   replays a captured composite frame on a GPU-less non-Apple host** *(modern
-   `vmapple` track)*. A from-scratch reimplementation of the Apple PVG device that
-   runs **without** Apple's `ParavirtualizedGraphics.framework`, plus a translator
-   that turns the guest's Metal-derived GPU command stream into **software Vulkan
-   (Mesa lavapipe / llvmpipe)**. The guest's accelerated render submit (the
-   `CmdExecIndirect2` "op-0x37" stream) decodes to a fixed, small vocabulary of
-   **9 render opcodes** that map 1:1 onto core Vulkan; the translator walks that
-   inner Metal stream, recognizes the textured-quad composite signature, and
-   replays it through an embedded SPIR-V pipeline into a BGRA8 target — driven by
-   a timeline-semaphore completion path — on a non-Apple aarch64 Linux host with
-   Mesa lavapipe (software Vulkan, no GPU). **Honesty:** this proves the full
-   op-0x37 → Vulkan *pipeline* end to end, but the replay's source texture is the
-   *captured* composite, so it is **not yet** live execution of the guest's own
-   per-layer GPU work — no live, guest-rendered desktop frame has been
-   screendump-verified on a non-Apple host. The two pieces that were the open
-   frontier here — **resolving the guest's real surface backings** and **a real
-   GPU-completion contract** — are now *implemented* (contribution 6); a live,
-   verified desktop frame on a non-Apple host remains the open goal.
-   Reproducible: build `anyos-qemu` + the translator, supply **your own** macOS
-   restore image, and run on a non-Apple ARM/Linux host with lavapipe. The method,
-   the op-0x37 two-layer model, the 9-opcode subset, the opcode→`vkCmd` mapping,
-   and the build/run steps are in
-   [`docs/metal-vulkan-translator.md`](docs/metal-vulkan-translator.md); the
-   original GPLv2 translator is [`gpu-translator/apple-gfx-vk.c`](gpu-translator/apple-gfx-vk.c).
+This repository supplies the missing host side:
 
-5. **A modern set-up macOS boots under KVM to the GPU-execution stage on a
-   non-Apple ARM host** *(modern `vmapple` track, `patches/vmapple/`)*. Distinct
-   from the Big Sur / TCG boot above, an already-set-up macOS 26 reaches full
-   userland — Bluetooth, networking, audio, a complete APFS root, and the
-   paravirtual-GPU stack submitting real GPU command streams — under **KVM** on a
-   non-Apple ARM host. The blocker was a host debug-feature gap
-   (`ID_AA64DFR0_EL1.DoubleLock` is unspoofable under KVM, so XNU can never mask
-   the debug exceptions it expects to lock out → a kernel-assertion + EL0-`SIGTRAP`
-   cascade that panics the guest), cleared by KVM-gated, runtime-anchored
-   guest-kernel debug-exception disarms (no Apple bytes shipped; anchors pinned
-   from the live kernel). This puts the modern guest **at** the graphics frontier
-   of contribution 4 — the GPU command stream now arrives; making it *complete*
-   (live render + a real completion contract) is the remaining gap.
+1. a QEMU device that speaks to macOS's existing `AppleParavirtGPU` driver;
+2. resource and command decoding for the guest's graphics queues;
+3. a translator from Metal AIR programs to SPIR-V;
+4. a Vulkan renderer, including render, compute, tile, depth/stencil, texture,
+   synchronization, and presentation paths;
+5. completion stamps and display interrupts so macOS knows work finished;
+6. a QEMU display surface available over VNC.
 
-6. **Real surface-backing resolution + a real GPU-completion contract** *(modern
-   `vmapple` track)* — the two pieces contribution 4 named as its open frontier,
-   now implemented. (a) The guest's per-layer UI source textures are **not** placed
-   on the GPU command FIFO; they are **objectID-indexed resources** installed
-   out-of-band (a GPU-virtual-address class and a host-shared-IOSurface class). That
-   wire model was reverse-engineered and an `objectID → backing` resolver
-   (`gt_resource`) implemented, so the translator can bind each composite layer's
-   real backing instead of a captured one. (b) A real **GPU-completion contract** is
-   implemented: an execution stamp signalled *after* the render actually completes,
-   and on present a display stamp + display interrupt — the edge a paravirtual-GPU
-   guest waits on to retire its command-timeout watchdog and wake its compositor —
-   marshalled onto the emulator's lock-holding thread for safety. In offline replay
-   the translator renders a 1920×1080 `task=1` composite frame with the resolver and
-   completion paths active. **Honesty:** this is verified at the host/translator
-   boundary only (the stamps / display interrupt / present are exercised offline) —
-   it is **not yet** a live, guest-rendered desktop on a non-Apple host. Deploying
-   this tree under KVM and confirming the live compositor-wake is the remaining step,
-   and one class of UI surfaces (host-shared IOSurfaces) is a known remaining sub-gap.
-   *The resolver + completion-contract source lives in the project's development
-   tree; the translator published in this repo is the op-0x37 → Vulkan pipeline
-   snapshot of contribution 4 and is updated in periodic source drops.*
+It does **not** emulate an Apple AGX GPU. It translates the paravirtual command
+stream to a host graphics API. On the tested machine Vulkan runs through Mesa's
+CPU renderer, lavapipe/llvmpipe. That makes the result portable and faithful,
+but it is not hardware acceleration.
 
-| Capability | Host | Status |
+## The stack in plain language
+
+```text
+macOS application and WindowServer
+        |
+AppleParavirtGPU.kext (already included in macOS)
+        |
+virtual device queues exposed by QEMU
+        |
+this project's decoder and resource manager
+        |
+Metal AIR -> SPIR-V translation
+        |
+Vulkan -> Mesa lavapipe/llvmpipe -> CPU
+        |
+QEMU display surface -> VNC window
+```
+
+Three pieces are built from this repository:
+
+- `vendor/pvg-vulkan`: the device model and repository-owned QEMU tree;
+- `vendor/metal2vulkan`: the AIR-to-SPIR-V translator;
+- `scripts/pvg_vulkan`: source checks and snapshot-safe launch/stop scripts.
+
+The final executable is:
+
+```text
+$HOME/pvg-live-src/pvg-vulkan/vendor/qemu/build/qemu-system-aarch64
+```
+
+## What you must supply
+
+The repository deliberately excludes all Apple-proprietary inputs:
+
+| Input | What it is | How to obtain it |
 |---|---|---|
-| Boot to userland `bash` (serial) | Linux / Windows / macOS ARM (x86 fallback) | **Reached** |
-| Interactive shell over serial | Any | **Reached** |
-| Graphical kernel console (framebuffer / VNC) | Any | **Reached** |
-| Cross-platform build + boot | Linux / ARM | **Proven** (~50 s to bash) |
-| Framework-free PVG + op-0x37 → Vulkan *pipeline* (lavapipe, no GPU) | non-Apple ARM / Linux | **Replay proven** (offline; captured-pixel source — see Honesty above) |
-| objectID → real-backing resolver + GPU-completion contract | non-Apple ARM / Linux | **Implemented + host-side verified offline** (live, in-guest = open) |
-| Modern set-up macOS → GPU-execution stage under KVM | non-Apple ARM | **Reached** (boot); translator render gaps now closed (deploy = next) |
-| Live, guest-rendered composite / desktop frame on a non-Apple host | non-Apple ARM / Linux | **Open frontier** |
-| Full Aqua / WindowServer desktop | — | Out of scope here |
+| `AVPBooter.vmapple2.bin` | Apple's arm64 VM booter | Copy it from `/System/Library/Frameworks/Virtualization.framework/Versions/A/Resources/` on an Apple Silicon Mac you control. |
+| `disk.img` | Installed arm64 macOS system disk | Create a macOS VM from a UniversalMac IPSW you are licensed to use, using Apple's Virtualization framework or a tool such as `macosvm`. |
+| `aux.img` | AUX/NVRAM state paired with that VM | Keep the AUX/NVRAM file produced with the same VM. Do not mix it with another disk. |
+| `config.json` | VM identity containing the ECID | Keep the configuration produced with the VM. You may instead pass the numeric ECID as `MACOS_ECID`. |
 
-## Layout
+The proven run used an already-installed macOS 26 guest whose owner had
+disabled SIP and AMFI. Those are owner-controlled guest security settings; this
+repository does not change them for you. Do not publish or redistribute any of
+the four inputs above.
 
-```
-STATUS.md                            What is reached / proven, with the landmark boot chain.
-docs/ROADMAP_crossplatform_gui.md    Phased Linux / Windows-ARM port + display tiers.
-docs/metal-vulkan-translator.md      The op-0x37 → Vulkan/lavapipe translator: model, 9-opcode subset, build/run.
-patches/tcg/                         The serial + W^X fixes (reference diff + rebuild recipe).
-patches/graphics/                    The xnu-ramfb kernel-console activation + VNC viewing.
-patches/vmapple/                     KVM guest-kernel debug-exception boot fixes (modern macOS → GPU stage).
-gpu-translator/                      The full modern-graphics source set (GPLv2): the framework-free
-                                     PVG device backend (apple-gfx-native.c/.h), the op-0x37 → software-
-                                     Vulkan translator (apple-gfx-vk.c), the interface seam (apple-gfx-vk.h),
-                                     and the embedded SPIR-V present shaders (pvg_vk_shaders.h).
+Put the files on the Linux host:
+
+```bash
+mkdir -p "$HOME/anyos-artifacts"
+cp /your/path/AVPBooter.vmapple2.bin "$HOME/anyos-artifacts/"
+cp /your/path/disk.img "$HOME/anyos-artifacts/"
+cp /your/path/aux.img "$HOME/anyos-artifacts/"
+cp /your/path/config.json "$HOME/anyos-artifacts/"
+chmod 0444 "$HOME/anyos-artifacts/"{AVPBooter.vmapple2.bin,disk.img,aux.img,config.json}
 ```
 
-## Reproducing
+Read-only bases are mandatory. The launcher also uses QEMU's `-snapshot`, so a
+failed experiment cannot modify the golden disk or AUX image.
 
-See **`patches/tcg/README.md`**. In short: build QEMU 5.1.0 + the upstream
-XNU-on-QEMU fork, apply the W^X / serial patch, supply your own J273
-kernelcache + device tree + ramdisk, and launch the `macos11-j273-a12z` machine
-with a serial console. On a Linux/ARM host the W^X machinery compiles out, so the
-~2.8× penalty disappears and boot-to-shell lands in well under a minute.
+## Host requirements
 
-## Built on / license
+- ARM64 Linux with working KVM (`/dev/kvm` readable and writable);
+- Ubuntu 24.04 for the tested package set;
+- at least 6 GiB of free 2 MiB hugepages for the guest;
+- enough ordinary RAM and storage to build QEMU and Rust dependencies;
+- Vulkan loader plus Mesa lavapipe;
+- Rust stable, LLVM, SPIR-V Tools, Ninja, a C compiler, and QEMU build
+  dependencies.
 
-GPLv2 — see [`LICENSE`](LICENSE). This is a **derivative of QEMU**
-(<https://www.qemu.org>) and is distributed under the same terms; no
-Apple-copyrighted material is included. It builds, as a reference, on the prior
-open-source XNU-on-QEMU lineage (Aleph Security `xnu-qemu-arm64`;
-`zhuowei/qemu`; and the Cylance/BlackBerry J273 machine model + original
-boot-to-bash demonstration on Linux/TCG).
+The tested Axion host has 96 CPU cores, but the fastest measured setup used one
+macOS vCPU and two llvmpipe threads. A request for 48 renderer threads was
+capped at 32 actual workers and was slower; extra guest CPUs remained powered
+off on this host. More CPU cores do not become GPU execution units.
+
+## Build
+
+Clone the repository on the ARM64 Linux host:
+
+```bash
+git clone https://github.com/medfa12/apple-silicon-anyos-project.git
+cd apple-silicon-anyos-project
+```
+
+Install the tested Ubuntu packages:
+
+```bash
+bash scripts/setup-ubuntu-arm64.sh
+```
+
+If the script adds you to the `kvm` group, log out and back in once. Confirm
+that KVM and Vulkan are available:
+
+```bash
+test -r /dev/kvm && test -w /dev/kvm && echo "KVM ready"
+vulkaninfo --summary
+```
+
+Build the translator, device, and QEMU:
+
+```bash
+bash scripts/build-linux-arm64.sh
+```
+
+The build script first checks that every repository-owned source seam is
+present, copies a clean source tree to `$HOME/pvg-live-src`, then builds QEMU
+with the Vulkan backend. It does not download Apple software.
+
+## Run
+
+The convenience wrapper uses the only profile validated on Axion:
+
+```bash
+bash scripts/run-linux-arm64.sh
+```
+
+Its defaults are:
+
+- artifacts in `$HOME/anyos-artifacts`;
+- 6 GiB guest RAM backed by an exact hugepage pool;
+- one macOS vCPU;
+- two lavapipe threads;
+- `-cpu host,pmu=off`, required by the tested Axion KVM host;
+- no guest network;
+- QEMU VNC bound to `127.0.0.1:5900`;
+- snapshot-only disk and AUX access.
+
+The command prints a run directory such as:
+
+```text
+$HOME/pvg-live-runs/20260817-165226
+```
+
+On a Linux desktop, open the live guest locally:
+
+```bash
+xtigervncviewer 127.0.0.1:5900
+```
+
+For a headless host, use a secured desktop on that host and run the VNC viewer
+inside it. Do not expose port 5900 to the public Internet.
+
+The first 1440×1080 surface appeared at about 52 seconds in the final Axion
+run. The wallpaper appeared around 233 seconds and the complete Language panel
+around 320 seconds. A black window during early boot is normal; logs alone do
+not count as a rendered result.
+
+### Stop safely
+
+Use the exact run directory printed by the launcher:
+
+```bash
+MACOS_DISK="$HOME/anyos-artifacts/disk.img" \
+MACOS_AUX="$HOME/anyos-artifacts/aux.img" \
+bash scripts/pvg_vulkan/stop_nested_kvm.sh \
+  "$HOME/pvg-live-runs/YYYYMMDD-HHMMSS"
+```
+
+The stop script asks QEMU to exit, then verifies that the disk and AUX size,
+modification time, and inode are unchanged.
+
+## Useful overrides
+
+Defaults are intentionally conservative. Set overrides on the run command:
+
+```bash
+MACOS_ECID=123456789 \
+MACOS_CPUS=1 \
+PVG_LAVAPIPE_THREADS=2 \
+MACOS_RAM=6G \
+bash scripts/run-linux-arm64.sh
+```
+
+Important paths can also be changed:
+
+```bash
+ANYOS_ARTIFACT_ROOT=/data/macos-vm \
+PVG_RUN_ROOT=/data/pvg-runs \
+bash scripts/run-linux-arm64.sh
+```
+
+## Expected status and limits
+
+What is live-proven on non-Apple ARM:
+
+- macOS 26 boots through firmware and userland;
+- the built-in paravirtual GPU driver attaches;
+- real guest render and compute work reaches Vulkan;
+- wallpaper, blur, translucent material, greeting, globe, text, list, and
+  controls render in the QEMU display;
+- the Welcome and Language Setup Assistant screens are interactive;
+- direct VNC display works from the Linux host.
+
+What is not yet claimed:
+
+- a completed Aqua desktop on non-Apple ARM;
+- useful real-time performance;
+- support for ARM hosts other than Google Axion C4A bare metal;
+- support for arbitrary macOS releases or mismatched disk/AUX/firmware sets;
+- AGX hardware emulation or passthrough;
+- Windows ARM/WHPX support in this release.
+
+## Troubleshooting
+
+`/dev/kvm` is not writable:
+
+```bash
+sudo usermod -aG kvm "$USER"
+```
+
+Then log out and back in. Do not run the complete VM as root merely to bypass
+group membership.
+
+`KVM_RUN` returns `EINVAL` immediately on Axion:
+
+Use the wrapper's `host,pmu=off` CPU setting. The tested host rejected its PMU
+shape before firmware executed.
+
+Hugepage allocation fails:
+
+Stop other large VMs, confirm `/dev/hugepages` is mounted, and check:
+
+```bash
+grep -E 'HugePages|Hugepagesize' /proc/meminfo
+```
+
+The launcher requests exactly the number of hugepages needed for `MACOS_RAM`.
+
+The display remains black:
+
+- wait through the early boot window;
+- confirm the `serial.log` in the run directory reached the end of iBootStage2;
+- check `pvg-vulkan-fail.log` for `present_content` lines;
+- keep one guest vCPU and two renderer threads on Axion;
+- verify that disk, AUX, AVPBooter, and ECID came from the same VM.
+
+## Repository layout
+
+```text
+README.md                       this complete public guide
+scripts/setup-ubuntu-arm64.sh   tested Ubuntu dependencies and host setup
+scripts/build-linux-arm64.sh    clean source check and QEMU/Vulkan build
+scripts/run-linux-arm64.sh      measured snapshot-only Axion profile
+scripts/pvg_vulkan/             lower-level build, launch, and safe-stop tools
+vendor/pvg-vulkan/              device model plus repository-owned QEMU source
+vendor/metal2vulkan/            Metal AIR to SPIR-V translator
+```
+
+Private research notes, captures, Apple-derived binaries, guest images, and
+machine credentials are intentionally absent from the public repository.
+
+## License and independence
+
+Each source component retains its own license. The QEMU tree is distributed
+under QEMU's GPL terms; the paravirtual graphics device is LGPL-3.0-or-later;
+the translator retains the license in `vendor/metal2vulkan/LICENSE`. See the
+license files beside each component.
+
+This is an independent clean-room interoperability project. It is not
+affiliated with, sponsored by, or endorsed by Apple or the QEMU project. macOS,
+Metal, Apple Silicon, and related names are trademarks of their respective
+owners.

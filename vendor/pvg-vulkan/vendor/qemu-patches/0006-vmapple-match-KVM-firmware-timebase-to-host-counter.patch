@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gera <gera@72241.local>
+Date: Mon, 17 Aug 2026 10:30:00 -0400
+Subject: [PATCH] vmapple: match KVM firmware timebase to host counter
+
+Arm KVM exposes the hardware counter frequency without a frequency-scaling
+register. Rewrite the firmware's single 24 MHz timebase value when the KVM
+host uses a different rate, keeping guest timebase math consistent.
+---
+ hw/vmapple/vmapple.c | 53 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/hw/vmapple/vmapple.c b/hw/vmapple/vmapple.c
+index 364819bf..59162529 100644
+--- a/hw/vmapple/vmapple.c
++++ b/hw/vmapple/vmapple.c
+@@ -674,6 +674,7 @@ static void vmapple_firmware_init(VMAppleMachineState *vms,
+ {
+     hwaddr size = vms->memmap[VMAPPLE_FIRMWARE].size;
+     hwaddr base = vms->memmap[VMAPPLE_FIRMWARE].base;
++    const uint32_t native_timebase_hz = 24000000;
+     const char *bios_name;
+     int image_size;
+     char *fname;
+@@ -691,13 +692,53 @@ static void vmapple_firmware_init(VMAppleMachineState *vms,
+     }
+ 
+     memory_region_init_ram(&vms->fw_mr, NULL, "firmware", size, &error_fatal);
+-    image_size = load_image_mr(fname, &vms->fw_mr);
+-
+-    g_free(fname);
+-    if (image_size < 0) {
+-        error_report("Could not load ROM image '%s'", bios_name);
+-        exit(1);
++    if (kvm_enabled() && ARM_CPU(first_cpu)->gt_cntfrq_hz != 0 &&
++        ARM_CPU(first_cpu)->gt_cntfrq_hz != native_timebase_hz) {
++        uint64_t host_timebase_hz = ARM_CPU(first_cpu)->gt_cntfrq_hz;
++        g_autofree uint8_t *firmware = NULL;
++        size_t offset;
++        int replacements = 0;
++        ssize_t loaded;
++
++        if (host_timebase_hz > UINT32_MAX) {
++            error_report("KVM counter frequency is too large: %" PRIu64,
++                         host_timebase_hz);
++            exit(1);
++        }
++        image_size = get_image_size(fname, NULL);
++        if (image_size < 0 || (hwaddr)image_size > size) {
++            error_report("Could not size ROM image '%s'", bios_name);
++            exit(1);
++        }
++        firmware = g_malloc0(image_size);
++        loaded = load_image_size(fname, firmware, image_size);
++        if (loaded != image_size) {
++            error_report("Could not read complete ROM image '%s'", bios_name);
++            exit(1);
++        }
++        for (offset = 0; offset + sizeof(uint32_t) <= (size_t)loaded;
++             offset += sizeof(uint32_t)) {
++            if (ldl_le_p(firmware + offset) == native_timebase_hz) {
++                stl_le_p(firmware + offset, (uint32_t)host_timebase_hz);
++                replacements++;
++            }
++        }
++        if (replacements != 1) {
++            error_report("KVM timebase patch expected one aligned firmware "
++                         "constant, found %d", replacements);
++            exit(1);
++        }
++        rom_add_blob_fixed("vmapple.firmware", firmware, loaded, base);
++        info_report("vmapple: KVM timebase 24000000 -> %" PRIu64 " Hz",
++                    host_timebase_hz);
++    } else {
++        image_size = load_image_mr(fname, &vms->fw_mr);
++        if (image_size < 0) {
++            error_report("Could not load ROM image '%s'", bios_name);
++            exit(1);
++        }
+     }
++    g_free(fname);
+ 
+     memory_region_add_subregion(get_system_memory(), base, &vms->fw_mr);
+ }
+-- 
+2.50.1
