@@ -150,7 +150,10 @@ bash scripts/build-linux-arm64.sh
 
 The build script first checks that every repository-owned source seam is
 present, copies a clean source tree to `$HOME/pvg-live-src`, then builds QEMU
-with the Vulkan backend. It does not download Apple software.
+with the Vulkan backend. It does not download Apple software. The public build
+disables QEMU's GnuTLS feature because this release deliberately omits QEMU's
+bundled TLS private-key test fixtures; the proven display is loopback-only VNC
+and does not use QEMU TLS.
 
 ## Run
 

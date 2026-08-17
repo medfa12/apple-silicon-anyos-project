@@ -260,6 +260,7 @@ if [ ! -f "build/build.ninja" ]; then
         --disable-linux-user \
         --disable-tools \
         --disable-install-blobs \
+        --disable-gnutls \
         "$HVF_PRIVATE_ISA_MESON_OPT" \
         "$PVG_VULKAN_MESON_OPT"
       ;;
@@ -275,6 +276,7 @@ if [ ! -f "build/build.ninja" ]; then
         --disable-linux-user \
         --disable-tools \
         --disable-install-blobs \
+        --disable-gnutls \
         "$HVF_PRIVATE_ISA_MESON_OPT" \
         "$PVG_VULKAN_MESON_OPT"
       ;;
