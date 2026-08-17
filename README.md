@@ -1,8 +1,15 @@
-# macOS 26 graphics on non-Apple ARM
+# macOS 26 virtual machine on non-Apple ARM
 
-This project runs the built-in macOS paravirtual graphics driver through QEMU
-and renders its work with Vulkan on an ARM Linux host. The guest is unchanged:
-there is no replacement macOS graphics driver and no custom kext to install.
+This is an end-to-end QEMU virtual-machine stack for running macOS 26 on an ARM
+Linux host. It covers the hard parts below the desktop—firmware handoff, ARM
+CPU behavior, signed pointers, interrupts, timers, storage, and Apple-specific
+devices—as well as the paravirtual GPU and Vulkan renderer that make the guest
+visible.
+
+The guest is unchanged: there is no replacement macOS graphics driver and no
+custom kext to install. The project adapts QEMU and KVM to the assumptions made
+by macOS, then runs the built-in macOS paravirtual graphics driver and translates
+its Metal work to Vulkan.
 
 The current source has rendered the macOS 26 Welcome and Language screens on a
 non-Apple ARM machine, including the lake wallpaper, translucent material,
@@ -16,12 +23,49 @@ goal is a later Aqua screen or the completed desktop.
 No Apple software is included. You must provide your own licensed macOS image,
 firmware, and VM identity files.
 
-## What this adds to `vmapple`
+## What the project had to solve
 
-QEMU's `vmapple` machine describes the virtual Apple Silicon computer: CPUs,
-memory, timers, interrupt controller, storage, firmware handoff, and the place
-where a graphics device attaches. That is necessary, but it is not a graphics
-renderer by itself.
+The screenshot is the easiest result to recognize, but it is the end of a much
+longer boot chain. Before macOS could draw anything, the VM had to make Tahoe's
+kernel and services run correctly on a generic ARM KVM host.
+
+On the CPU and machine side, this repository adds or repairs:
+
+- the AVPBooter-to-XNU firmware and memory handoff;
+- Apple vendor hypercalls that generic Linux KVM does not normally implement;
+- exact compatibility handling for privileged instructions and debug state
+  expected by XNU but unavailable on the tested host;
+- pointer-authentication key sharing when secondary CPUs start, so signed
+  kernel pointers remain valid across vCPUs;
+- interrupt-controller accesses that KVM cannot decode from Tahoe's instruction
+  form, including safe live access while other vCPUs are running;
+- host timer-frequency adaptation and the Axion PMU setting required to enter
+  KVM successfully;
+- the vmapple storage, NVRAM, AES, PCI, UART, RTC, and other devices needed to
+  reach macOS userland.
+
+On the display side, it adds the complete guest-GPU command path: resources,
+queues, Metal shader translation, Vulkan execution, completion signaling, and
+presentation to the QEMU display.
+
+Neither half substitutes for the other. A perfect renderer is useless if XNU
+cannot survive CPU bring-up, and a booting kernel does not produce a usable GUI
+without the missing graphics host.
+
+## What this adds beyond upstream `vmapple`
+
+QEMU's upstream `vmapple` machine is the starting blueprint for a virtual Apple
+Silicon computer. It describes the basic memory map, CPUs, timers, interrupt
+controller, storage, firmware handoff, and the place where a graphics device
+attaches. It is necessary, but it is not a turnkey macOS 26 VM on generic ARM
+Linux.
+
+The machine and KVM changes in this repository bridge CPU and platform
+differences that upstream `vmapple` does not handle. Those changes are what let
+Tahoe pass early firmware, XNU, device matching, and userland. Multi-vCPU
+bring-up is validated on the local nested-KVM development rail; the Axion
+bare-metal profile currently uses one guest CPU because its secondaries stayed
+powered off in the measured runs.
 
 On an Apple host, QEMU's usual `apple-gfx` path asks Apple's private
 `ParavirtualizedGraphics.framework` to perform the graphics work. That
@@ -29,7 +73,7 @@ framework is not present on Linux or Windows, so compiling or booting
 `vmapple` alone cannot give a macOS guest accelerated graphics on non-Apple
 hardware.
 
-This repository supplies the missing host side:
+For graphics, this repository supplies the other missing host side:
 
 1. a QEMU device that speaks to macOS's existing `AppleParavirtGPU` driver;
 2. resource and command decoding for the guest's graphics queues;
@@ -44,10 +88,18 @@ stream to a host graphics API. On the tested machine Vulkan runs through Mesa's
 CPU renderer, lavapipe/llvmpipe. That makes the result portable and faithful,
 but it is not hardware acceleration.
 
-## The stack in plain language
+## The full stack in plain language
 
 ```text
-macOS application and WindowServer
+Apple AVPBooter and the user's VM identity
+        |
+QEMU vmapple machine + this project's CPU/KVM and device work
+        |
+Linux KVM on a non-Apple ARM CPU
+        |
+macOS kernel, drivers, launchd, and WindowServer
+        |
+macOS applications
         |
 AppleParavirtGPU.kext (already included in macOS)
         |
@@ -62,9 +114,11 @@ Vulkan -> Mesa lavapipe/llvmpipe -> CPU
 QEMU display surface -> VNC window
 ```
 
-Three pieces are built from this repository:
+The main pieces built from this repository are:
 
-- `vendor/pvg-vulkan`: the device model and repository-owned QEMU tree;
+- `vendor/pvg-vulkan/vendor/qemu`: the full QEMU tree, including the vmapple
+  machine, ARM/KVM compatibility work, devices, and display integration;
+- `vendor/pvg-vulkan`: the paravirtual GPU device and command renderer;
 - `vendor/metal2vulkan`: the AIR-to-SPIR-V translator;
 - `scripts/pvg_vulkan`: source checks and snapshot-safe launch/stop scripts.
 
@@ -232,7 +286,12 @@ bash scripts/run-linux-arm64.sh
 
 What is live-proven on non-Apple ARM:
 
-- macOS 26 boots through firmware and userland;
+- AVPBooter hands off to XNU under Linux KVM;
+- macOS reaches kernel, driver matching, userland, and Setup Assistant;
+- the virtual CPU, timer, interrupt, storage, NVRAM, and AES paths are sufficient
+  for the tested guest to run;
+- secondary vCPUs can start with valid pointer-authentication state on the
+  validated local nested-KVM rail;
 - the built-in paravirtual GPU driver attaches;
 - real guest render and compute work reaches Vulkan;
 - wallpaper, blur, translucent material, greeting, globe, text, list, and
